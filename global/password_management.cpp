@@ -43,11 +43,11 @@ namespace OKps
             }
         }
 
-        //整个进程共用一个随机源
-        std::random_device & random_device_instance()
+        //清零单个标量的便捷函数
+        template <typename T>
+        void secure_kill(T & value) noexcept
         {
-            static std::random_device device;
-            return device;
+            secure_zero(&value, sizeof(T));
         }
 
         //将字符串的内容清零
@@ -74,7 +74,7 @@ namespace OKps
         std::vector<std::byte> random_bytes(std::size_t const length)
         {
             std::vector<std::byte> result(length);
-            std::random_device & device = random_device_instance();
+            std::random_device device;
             std::uniform_int_distribution<unsigned int> distribution(0, 255);
             for (auto & item : result)
             {
@@ -90,7 +90,7 @@ namespace OKps
             {
                 return 0;
             }
-            std::random_device & device = random_device_instance();
+            std::random_device device;
             std::uniform_int_distribution<std::size_t> distribution(0, bound - 1);
             return distribution(device);
         }
@@ -219,7 +219,10 @@ namespace OKps
 
         TYPE_sha256::~TYPE_sha256() noexcept
         {
+            secure_zero(this->MEMBER_state.data(), this->MEMBER_state.size() * sizeof(std::uint32_t));
             secure_zero(this->MEMBER_block.data(), this->MEMBER_block.size());
+            this->MEMBER_block_used = 0;
+            this->MEMBER_total_length = 0;
         }
 
         TYPE_sha256::TYPE_sha256(TYPE_sha256 const & origin) noexcept
@@ -247,6 +250,7 @@ namespace OKps
             , MEMBER_block_used(origin.MEMBER_block_used)
             , MEMBER_total_length(origin.MEMBER_total_length)
         {
+            secure_zero(origin.MEMBER_state.data(), origin.MEMBER_state.size() * sizeof(std::uint32_t));
             secure_zero(origin.MEMBER_block.data(), origin.MEMBER_block.size());
             origin.MEMBER_block_used = 0;
             origin.MEMBER_total_length = 0;
@@ -256,10 +260,15 @@ namespace OKps
         {
             if (this != std::addressof(origin))
             {
+                secure_zero(this->MEMBER_state.data(), this->MEMBER_state.size() * sizeof(std::uint32_t));
+                secure_zero(this->MEMBER_block.data(), this->MEMBER_block.size());
+
                 this->MEMBER_state = origin.MEMBER_state;
                 this->MEMBER_block = origin.MEMBER_block;
                 this->MEMBER_block_used = origin.MEMBER_block_used;
                 this->MEMBER_total_length = origin.MEMBER_total_length;
+
+                secure_zero(origin.MEMBER_state.data(), origin.MEMBER_state.size() * sizeof(std::uint32_t));
                 secure_zero(origin.MEMBER_block.data(), origin.MEMBER_block.size());
                 origin.MEMBER_block_used = 0;
                 origin.MEMBER_total_length = 0;
@@ -505,15 +514,24 @@ namespace OKps
             std::uint32_t const iterations
         )
         {
+            //PBKDF2 的迭代次数只允许在合理范围内，防止 DoS
+            static constexpr std::uint32_t const pbkdf2_max_iterations = 100000000;
             if (iterations == 0)
             {
                 throw std::invalid_argument("PBKDF2 的迭代次数不能为0");
+            }
+            if (iterations > pbkdf2_max_iterations)
+            {
+                throw std::invalid_argument("PBKDF2 的迭代次数超过允许上限");
             }
 
             //第一个分组的索引固定为1
             std::array<std::byte, 4> const block_index = { std::byte{0}, std::byte{0}, std::byte{0}, std::byte{1} };
 
-            TYPE_hmac_sha256 first(password, password_length);
+            //预先计算 key 预处理后的 HMAC 状态，供每次迭代复制使用，避免重复构造
+            TYPE_hmac_sha256 const worker_template(password, password_length);
+
+            TYPE_hmac_sha256 first = worker_template;
             first.update(salt, salt_length);
             first.update(block_index.data(), block_index.size());
             std::array<std::byte, TYPE_sha256::digest_length> u = first.finish();
@@ -521,7 +539,7 @@ namespace OKps
 
             for (std::uint32_t count = 1; count < iterations; count++)
             {
-                TYPE_hmac_sha256 worker(password, password_length);
+                TYPE_hmac_sha256 worker = worker_template;
                 worker.update(u.data(), u.size());
                 u = worker.finish();
                 for (std::size_t position = 0; position < result.size(); position++)
@@ -612,78 +630,57 @@ namespace OKps
             std::byte const * const key,
             std::byte const * const nonce,
             std::uint32_t const counter
-        ) noexcept
+        )
         {
+            //检查计数器是否会溢出：ceil(length/64) 个块，最后一个块的计数器值不能超 UINT32_MAX
+            std::size_t const blocks_needed = (length + 63) / 64;
+            if (blocks_needed > 0 and static_cast<std::uint64_t>(counter) + blocks_needed - 1 > UINT32_MAX)
+            {
+                throw std::invalid_argument("ChaCha20 计数器溢出：数据长度超出单次加密上限");
+            }
+
             std::size_t position = 0;
             std::uint32_t current = counter;
             while (position < length)
             {
-                std::array<std::byte, 64> const stream = chacha20_block(key, nonce, current);
+                std::array<std::byte, 64> stream = chacha20_block(key, nonce, current);
                 std::size_t const available = (std::min)(stream.size(), length - position);
                 for (std::size_t count = 0; count < available; count++)
                 {
                     data[position + count] ^= stream[count];
                 }
+                secure_zero(stream.data(), stream.size());
                 position += available;
                 current++;
             }
         }
 
         /*
-        Poly1305 一次性消息认证码
+        Poly1305 一次性消息认证码（流式上下文）
 
         key 是32字节的一次性密钥，前16字节为 r，后16字节为 s。
         内部用5个26位的肢体表示130位累加器。
+        支持分多次 update 送入数据，最后调用 finish 取得标签。
         */
-        std::array<std::byte, 16> poly1305(std::byte const * const key, std::byte const * const message, std::size_t const length) noexcept
+        class TYPE_poly1305 final
         {
-            //取出并钳位 r
-            std::uint32_t const r0 = (load_32_little_endian(key + 0) >> 0) & 0x3ffffff;
-            std::uint32_t const r1 = (load_32_little_endian(key + 3) >> 2) & 0x3ffff03;
-            std::uint32_t const r2 = (load_32_little_endian(key + 6) >> 4) & 0x3ffc0ff;
-            std::uint32_t const r3 = (load_32_little_endian(key + 9) >> 6) & 0x3f03fff;
-            std::uint32_t const r4 = (load_32_little_endian(key + 12) >> 8) & 0x00fffff;
+        private:
+            std::uint32_t r0, r1, r2, r3, r4;
+            std::uint32_t s1, s2, s3, s4;
+            std::uint32_t h0, h1, h2, h3, h4;
+            std::array<std::byte, 16> block_buffer;
+            std::size_t block_used;
+            std::array<std::byte, 16> s_bytes;
 
-            std::uint32_t const s1 = r1 * 5;
-            std::uint32_t const s2 = r2 * 5;
-            std::uint32_t const s3 = r3 * 5;
-            std::uint32_t const s4 = r4 * 5;
-
-            std::uint32_t h0 = 0;
-            std::uint32_t h1 = 0;
-            std::uint32_t h2 = 0;
-            std::uint32_t h3 = 0;
-            std::uint32_t h4 = 0;
-
-            std::size_t position = 0;
-            while (true)
+            void INNER_process_block(std::byte const * const block, bool const is_full) noexcept
             {
-                std::size_t const remaining = length - position;
-                if (remaining == 0)
-                {
-                    break;
-                }
+                std::uint32_t const high_bit = is_full ? (static_cast<std::uint32_t>(1) << 24) : 0;
 
-                //取出一个分组，完整分组的高位标记位为1
-                std::array<std::byte, 16> block;
-                block.fill(std::byte{0});
-                std::size_t const take = (std::min)(block.size(), remaining);
-                for (std::size_t count = 0; count < take; count++)
-                {
-                    block[count] = message[position + count];
-                }
-                std::uint32_t const high_bit = (take == block.size()) ? (static_cast<std::uint32_t>(1) << 24) : 0;
-                if (take < block.size())
-                {
-                    //不完整的分组在数据之后补一个0x01
-                    block[take] = std::byte{0x01};
-                }
-
-                h0 += (load_32_little_endian(block.data() + 0) >> 0) & 0x3ffffff;
-                h1 += (load_32_little_endian(block.data() + 3) >> 2) & 0x3ffffff;
-                h2 += (load_32_little_endian(block.data() + 6) >> 4) & 0x3ffffff;
-                h3 += (load_32_little_endian(block.data() + 9) >> 6) & 0x3ffffff;
-                h4 += (load_32_little_endian(block.data() + 12) >> 8) | high_bit;
+                h0 += (load_32_little_endian(block + 0) >> 0) & 0x3ffffff;
+                h1 += (load_32_little_endian(block + 3) >> 2) & 0x3ffffff;
+                h2 += (load_32_little_endian(block + 6) >> 4) & 0x3ffffff;
+                h3 += (load_32_little_endian(block + 9) >> 6) & 0x3ffffff;
+                h4 += (load_32_little_endian(block + 12) >> 8) | high_bit;
 
                 std::uint64_t const d0 = static_cast<std::uint64_t>(h0) * r0 + static_cast<std::uint64_t>(h1) * s4 + static_cast<std::uint64_t>(h2) * s3 + static_cast<std::uint64_t>(h3) * s2 + static_cast<std::uint64_t>(h4) * s1;
                 std::uint64_t d1 = static_cast<std::uint64_t>(h0) * r1 + static_cast<std::uint64_t>(h1) * r0 + static_cast<std::uint64_t>(h2) * s4 + static_cast<std::uint64_t>(h3) * s3 + static_cast<std::uint64_t>(h4) * s2;
@@ -709,79 +706,172 @@ namespace OKps
                 carry = h0 >> 26;
                 h0 &= 0x3ffffff;
                 h1 += static_cast<std::uint32_t>(carry);
-
-                secure_zero(block.data(), block.size());
-                position += take;
             }
 
-            //最后再完整地传播一次进位
-            std::uint32_t carry = h1 >> 26;
-            h1 &= 0x3ffffff;
-            h2 += carry;
-            carry = h2 >> 26;
-            h2 &= 0x3ffffff;
-            h3 += carry;
-            carry = h3 >> 26;
-            h3 &= 0x3ffffff;
-            h4 += carry;
-            carry = h4 >> 26;
-            h4 &= 0x3ffffff;
-            h0 += carry * 5;
-            carry = h0 >> 26;
-            h0 &= 0x3ffffff;
-            h1 += carry;
+        public:
+            TYPE_poly1305(std::byte const * const key) noexcept
+                : block_used(0)
+            {
+                r0 = (load_32_little_endian(key + 0) >> 0) & 0x3ffffff;
+                r1 = (load_32_little_endian(key + 3) >> 2) & 0x3ffff03;
+                r2 = (load_32_little_endian(key + 6) >> 4) & 0x3ffc0ff;
+                r3 = (load_32_little_endian(key + 9) >> 6) & 0x3f03fff;
+                r4 = (load_32_little_endian(key + 12) >> 8) & 0x00fffff;
 
-            //计算 h + 5 并与 h 比较，选择小于模数的那个
-            std::uint32_t g0 = h0 + 5;
-            std::uint32_t const g0_carry = g0 >> 26;
-            g0 &= 0x3ffffff;
-            std::uint32_t g1 = h1 + g0_carry;
-            std::uint32_t const g1_carry = g1 >> 26;
-            g1 &= 0x3ffffff;
-            std::uint32_t g2 = h2 + g1_carry;
-            std::uint32_t const g2_carry = g2 >> 26;
-            g2 &= 0x3ffffff;
-            std::uint32_t g3 = h3 + g2_carry;
-            std::uint32_t const g3_carry = g3 >> 26;
-            g3 &= 0x3ffffff;
-            std::uint32_t const g4 = h4 + g3_carry - (static_cast<std::uint32_t>(1) << 26);
+                s1 = r1 * 5;
+                s2 = r2 * 5;
+                s3 = r3 * 5;
+                s4 = r4 * 5;
 
-            //g4的最高位为1表示 h 小于模数，此时保留 h
-            std::uint32_t const mask = (g4 >> 31) - 1;
-            std::uint32_t const inverse_mask = ~mask;
+                h0 = 0;
+                h1 = 0;
+                h2 = 0;
+                h3 = 0;
+                h4 = 0;
 
-            h0 = (h0 & inverse_mask) | (g0 & mask);
-            h1 = (h1 & inverse_mask) | (g1 & mask);
-            h2 = (h2 & inverse_mask) | (g2 & mask);
-            h3 = (h3 & inverse_mask) | (g3 & mask);
-            h4 = (h4 & inverse_mask) | (g4 & mask);
+                block_buffer.fill(std::byte{0});
+                for (std::size_t count = 0; count < s_bytes.size(); count++)
+                {
+                    s_bytes[count] = key[16 + count];
+                }
+            }
 
-            //把5个26位肢体压回4个32位字
-            std::uint32_t w0 = (h0 | (h1 << 26));
-            std::uint32_t w1 = ((h1 >> 6) | (h2 << 20));
-            std::uint32_t w2 = ((h2 >> 12) | (h3 << 14));
-            std::uint32_t w3 = ((h3 >> 18) | (h4 << 8));
+            ~TYPE_poly1305() noexcept
+            {
+                secure_kill(r0); secure_kill(r1); secure_kill(r2); secure_kill(r3); secure_kill(r4);
+                secure_kill(s1); secure_kill(s2); secure_kill(s3); secure_kill(s4);
+                secure_kill(h0); secure_kill(h1); secure_kill(h2); secure_kill(h3); secure_kill(h4);
+                secure_zero(block_buffer.data(), block_buffer.size());
+                secure_zero(s_bytes.data(), s_bytes.size());
+                secure_kill(block_used);
+            }
 
-            //加上 s 并按小端序输出
-            std::uint64_t sum = static_cast<std::uint64_t>(w0) + load_32_little_endian(key + 16);
-            w0 = static_cast<std::uint32_t>(sum);
-            sum >>= 32;
-            sum += static_cast<std::uint64_t>(w1) + load_32_little_endian(key + 20);
-            w1 = static_cast<std::uint32_t>(sum);
-            sum >>= 32;
-            sum += static_cast<std::uint64_t>(w2) + load_32_little_endian(key + 24);
-            w2 = static_cast<std::uint32_t>(sum);
-            sum >>= 32;
-            sum += static_cast<std::uint64_t>(w3) + load_32_little_endian(key + 28);
-            w3 = static_cast<std::uint32_t>(sum);
+            void update(std::byte const * const data, std::size_t const length) noexcept
+            {
+                std::size_t position = 0;
 
-            std::array<std::byte, 16> result;
-            store_32_little_endian(result.data() + 0, w0);
-            store_32_little_endian(result.data() + 4, w1);
-            store_32_little_endian(result.data() + 8, w2);
-            store_32_little_endian(result.data() + 12, w3);
-            return result;
-        }
+                //先填满缓冲区中已有的不完整块
+                if (block_used > 0)
+                {
+                    std::size_t const take = (std::min)(block_buffer.size() - block_used, length);
+                    for (std::size_t count = 0; count < take; count++)
+                    {
+                        block_buffer[block_used + count] = data[count];
+                    }
+                    block_used += take;
+                    position += take;
+
+                    if (block_used == block_buffer.size())
+                    {
+                        INNER_process_block(block_buffer.data(), true);
+                        block_used = 0;
+                    }
+                }
+
+                //处理完整块
+                while (position + block_buffer.size() <= length)
+                {
+                    INNER_process_block(data + position, true);
+                    position += block_buffer.size();
+                }
+
+                //剩余数据存入缓冲区
+                if (position < length)
+                {
+                    std::size_t const remaining = length - position;
+                    for (std::size_t count = 0; count < remaining; count++)
+                    {
+                        block_buffer[count] = data[position + count];
+                    }
+                    block_used = remaining;
+                }
+            }
+
+            std::array<std::byte, 16> finish() noexcept
+            {
+                //处理最后的不完整块
+                if (block_used > 0)
+                {
+                    block_buffer[block_used] = std::byte{0x01};
+                    for (std::size_t count = block_used + 1; count < block_buffer.size(); count++)
+                    {
+                        block_buffer[count] = std::byte{0};
+                    }
+                    INNER_process_block(block_buffer.data(), false);
+                    block_used = 0;
+                }
+
+                //最后再完整地传播一次进位
+                std::uint32_t carry = h1 >> 26;
+                h1 &= 0x3ffffff;
+                h2 += carry;
+                carry = h2 >> 26;
+                h2 &= 0x3ffffff;
+                h3 += carry;
+                carry = h3 >> 26;
+                h3 &= 0x3ffffff;
+                h4 += carry;
+                carry = h4 >> 26;
+                h4 &= 0x3ffffff;
+                h0 += carry * 5;
+                carry = h0 >> 26;
+                h0 &= 0x3ffffff;
+                h1 += carry;
+
+                //计算 h + 5 并与 h 比较，选择小于模数的那个
+                std::uint32_t g0 = h0 + 5;
+                std::uint32_t const g0_carry = g0 >> 26;
+                g0 &= 0x3ffffff;
+                std::uint32_t g1 = h1 + g0_carry;
+                std::uint32_t const g1_carry = g1 >> 26;
+                g1 &= 0x3ffffff;
+                std::uint32_t g2 = h2 + g1_carry;
+                std::uint32_t const g2_carry = g2 >> 26;
+                g2 &= 0x3ffffff;
+                std::uint32_t g3 = h3 + g2_carry;
+                std::uint32_t const g3_carry = g3 >> 26;
+                g3 &= 0x3ffffff;
+                std::uint32_t const g4 = h4 + g3_carry - (static_cast<std::uint32_t>(1) << 26);
+
+                //g4的最高位为1表示 h 小于模数，此时保留 h
+                std::uint32_t const mask = (g4 >> 31) - 1;
+                std::uint32_t const inverse_mask = ~mask;
+
+                h0 = (h0 & inverse_mask) | (g0 & mask);
+                h1 = (h1 & inverse_mask) | (g1 & mask);
+                h2 = (h2 & inverse_mask) | (g2 & mask);
+                h3 = (h3 & inverse_mask) | (g3 & mask);
+                h4 = (h4 & inverse_mask) | (g4 & mask);
+
+                //把5个26位肢体压回4个32位字
+                std::uint32_t w0 = (h0 | (h1 << 26));
+                std::uint32_t w1 = ((h1 >> 6) | (h2 << 20));
+                std::uint32_t w2 = ((h2 >> 12) | (h3 << 14));
+                std::uint32_t w3 = ((h3 >> 18) | (h4 << 8));
+
+                //加上 s 并按小端序输出
+                std::uint64_t sum = static_cast<std::uint64_t>(w0) + load_32_little_endian(s_bytes.data() + 0);
+                w0 = static_cast<std::uint32_t>(sum);
+                sum >>= 32;
+                sum += static_cast<std::uint64_t>(w1) + load_32_little_endian(s_bytes.data() + 4);
+                w1 = static_cast<std::uint32_t>(sum);
+                sum >>= 32;
+                sum += static_cast<std::uint64_t>(w2) + load_32_little_endian(s_bytes.data() + 8);
+                w2 = static_cast<std::uint32_t>(sum);
+                sum >>= 32;
+                sum += static_cast<std::uint64_t>(w3) + load_32_little_endian(s_bytes.data() + 12);
+                w3 = static_cast<std::uint32_t>(sum);
+
+                std::array<std::byte, 16> result;
+                store_32_little_endian(result.data() + 0, w0);
+                store_32_little_endian(result.data() + 4, w1);
+                store_32_little_endian(result.data() + 8, w2);
+                store_32_little_endian(result.data() + 12, w3);
+
+                secure_kill(w0); secure_kill(w1); secure_kill(w2); secure_kill(w3);
+                return result;
+            }
+        };
 
         /*
         ChaCha20-Poly1305 认证加密（RFC 8439）
@@ -791,20 +881,7 @@ namespace OKps
         constexpr std::size_t aead_nonce_length = 12;
         constexpr std::size_t aead_tag_length = 16;
 
-        //把累计的认证数据按16字节对齐
-        void append_padding(std::vector<std::byte> & buffer)
-        {
-            while (true)
-            {
-                if (buffer.size() % 16 == 0)
-                {
-                    break;
-                }
-                buffer.push_back(std::byte{0});
-            }
-        }
-
-        //计算 ChaCha20-Poly1305 的认证标签
+        //计算 ChaCha20-Poly1305 的认证标签（分段处理，避免临时 vector 复制）
         std::array<std::byte, aead_tag_length> aead_tag
         (
             std::byte const * const key,
@@ -815,35 +892,44 @@ namespace OKps
             std::size_t const cipher_length
         )
         {
-            std::array<std::byte, 64> const first_block = chacha20_block(key, nonce, 0);
+            std::array<std::byte, 64> first_block = chacha20_block(key, nonce, 0);
 
-            std::vector<std::byte> mac_data;
-            mac_data.reserve(associated_length + cipher_length + 64);
-            for (std::size_t count = 0; count < associated_length; count++)
-            {
-                mac_data.push_back(associated_data[count]);
-            }
-            append_padding(mac_data);
-            for (std::size_t count = 0; count < cipher_length; count++)
-            {
-                mac_data.push_back(cipher[count]);
-            }
-            append_padding(mac_data);
+            TYPE_poly1305 ctx(first_block.data());
+            std::array<std::byte, 16> const zeros{};
 
+            //AAD + padding 到 16 字节对齐
+            if (associated_length > 0)
+            {
+                ctx.update(associated_data, associated_length);
+            }
+            std::size_t const aad_padding = (16 - (associated_length % 16)) % 16;
+            if (aad_padding > 0)
+            {
+                ctx.update(zeros.data(), aad_padding);
+            }
+
+            //密文 + padding 到 16 字节对齐
+            if (cipher_length > 0)
+            {
+                ctx.update(cipher, cipher_length);
+            }
+            std::size_t const cipher_padding = (16 - (cipher_length % 16)) % 16;
+            if (cipher_padding > 0)
+            {
+                ctx.update(zeros.data(), cipher_padding);
+            }
+
+            //两个 64 位长度字段
             std::array<std::byte, 8> length_bytes;
             store_64_little_endian(length_bytes.data(), associated_length);
-            for (std::size_t count = 0; count < length_bytes.size(); count++)
-            {
-                mac_data.push_back(length_bytes[count]);
-            }
+            ctx.update(length_bytes.data(), length_bytes.size());
             store_64_little_endian(length_bytes.data(), cipher_length);
-            for (std::size_t count = 0; count < length_bytes.size(); count++)
-            {
-                mac_data.push_back(length_bytes[count]);
-            }
+            ctx.update(length_bytes.data(), length_bytes.size());
 
-            std::array<std::byte, aead_tag_length> const result = poly1305(first_block.data(), mac_data.data(), mac_data.size());
-            secure_clear(mac_data);
+            std::array<std::byte, aead_tag_length> const result = ctx.finish();
+            //first_block 前 32 字节是 Poly1305 的一次性密钥，用完立即清零
+            secure_zero(first_block.data(), first_block.size());
+            secure_zero(length_bytes.data(), length_bytes.size());
             return result;
         }
 
@@ -951,8 +1037,22 @@ namespace OKps
     }
 
     password::password(password::rule const & flag)
-        : MEMBER_content(flag.INNER_generate())
+        : password(flag, 512)
     {
+    }
+
+    password::password(password::rule const & flag, std::uintmax_t try_count)
+        : MEMBER_content()
+    {
+        if (not flag.valid())
+        {
+            throw std::invalid_argument("密码规则无效，无法生成密码");
+        }
+        if (try_count == 0)
+        {
+            throw std::invalid_argument("尝试次数必须大于零");
+        }
+        this->MEMBER_content = flag.INNER_generate(try_count);
     }
 
     password::password(std::string const & content)
@@ -1055,7 +1155,8 @@ namespace OKps
             forbid_suffix_string,
             conjunction,
             disjunction,
-            negation
+            negation,
+            invalid
         };
 
         //从规则树中汇总出的正向约束
@@ -1097,6 +1198,8 @@ namespace OKps
             void operator =(TYPE_constraints && origin) noexcept = delete;
         };
     private:
+        friend class password::rule;
+
         TYPE_kind MEMBER_kind;
         std::size_t MEMBER_minimum;
         std::size_t MEMBER_maximum;
@@ -1108,6 +1211,8 @@ namespace OKps
         //按约束构造一个候选密码，无法构造时返回空
         static std::optional<std::string> INNER_build(TYPE_constraints const & constraints);
         TYPE_node() noexcept;
+        //仅指定节点类型（用于 invalid 等特殊节点）
+        explicit TYPE_node(TYPE_kind const kind) noexcept;
         //描述字符集合或字符串的节点
         TYPE_node(TYPE_kind const kind, std::string const & text);
         //描述"字符集合中至少出现 count 个"的节点
@@ -1140,6 +1245,17 @@ namespace OKps
 
     password::rule::TYPE_node::TYPE_node() noexcept
         : MEMBER_kind(TYPE_kind::length)
+        , MEMBER_minimum(0)
+        , MEMBER_maximum(0)
+        , MEMBER_count(0)
+        , MEMBER_text()
+        , MEMBER_left()
+        , MEMBER_right()
+    {
+    }
+
+    password::rule::TYPE_node::TYPE_node(TYPE_kind const kind) noexcept
+        : MEMBER_kind(kind)
         , MEMBER_minimum(0)
         , MEMBER_maximum(0)
         , MEMBER_count(0)
@@ -1484,6 +1600,10 @@ namespace OKps
         case TYPE_kind::negation:
             {
                 return not this->MEMBER_left->INNER_satisfy(content);
+            }
+        case TYPE_kind::invalid:
+            {
+                return false;
             }
         }
         return false;
@@ -1855,6 +1975,10 @@ namespace OKps
                 this->MEMBER_left->INNER_collect(constraints, not negated);
                 break;
             }
+        case TYPE_kind::invalid:
+            {
+                break;
+            }
         }
     }
 
@@ -2156,6 +2280,35 @@ namespace OKps
         }
     }
 
+    password::rule const password::rule::invalid_rule = password::rule(std::make_shared<TYPE_node const>(TYPE_node::TYPE_kind::invalid));
+
+    bool password::rule::valid() const noexcept
+    {
+        if (this->MEMBER_root == nullptr)
+        {
+            return true;
+        }
+        return this->MEMBER_root->MEMBER_kind != TYPE_node::TYPE_kind::invalid;
+    }
+
+    bool password::rule::operator ==(rule const & right) const noexcept
+    {
+        if (this->MEMBER_root == nullptr and right.MEMBER_root == nullptr)
+        {
+            return true;
+        }
+        if (this->MEMBER_root == nullptr or right.MEMBER_root == nullptr)
+        {
+            return false;
+        }
+        return this->MEMBER_root->MEMBER_kind == right.MEMBER_root->MEMBER_kind;
+    }
+
+    bool password::rule::operator !=(rule const & right) const noexcept
+    {
+        return not (*this == right);
+    }
+
     password::rule password::rule::length(std::size_t const minimum, std::size_t const maximum)
     {
         if (maximum < minimum)
@@ -2347,16 +2500,76 @@ namespace OKps
 
     password::rule password::rule::operator &&(rule const & right) const
     {
+        //无效规则短路：invalid && anything = invalid
+        if (not this->valid() or not right.valid())
+        {
+            return invalid_rule;
+        }
+
+        //基础冲突检测：仅当两个操作数都是原子规则时进行
+        if (this->MEMBER_root != nullptr and right.MEMBER_root != nullptr)
+        {
+            auto const left_kind = this->MEMBER_root->MEMBER_kind;
+            auto const right_kind = right.MEMBER_root->MEMBER_kind;
+
+            //长度区间交集为空
+            if (left_kind == TYPE_node::TYPE_kind::length and right_kind == TYPE_node::TYPE_kind::length)
+            {
+                std::size_t const left_min = this->MEMBER_root->MEMBER_minimum;
+                std::size_t const left_max = this->MEMBER_root->MEMBER_maximum;
+                std::size_t const right_min = right.MEMBER_root->MEMBER_minimum;
+                std::size_t const right_max = right.MEMBER_root->MEMBER_maximum;
+                if (left_max < right_min or right_max < left_min)
+                {
+                    return invalid_rule;
+                }
+            }
+
+            //require_character 与 forbid_character 集合完全相同
+            if ((left_kind == TYPE_node::TYPE_kind::require_character and right_kind == TYPE_node::TYPE_kind::forbid_character)
+                or (left_kind == TYPE_node::TYPE_kind::forbid_character and right_kind == TYPE_node::TYPE_kind::require_character))
+            {
+                if (this->MEMBER_root->MEMBER_text == right.MEMBER_root->MEMBER_text)
+                {
+                    return invalid_rule;
+                }
+            }
+
+            //require_string 与 forbid_string 完全相同
+            if ((left_kind == TYPE_node::TYPE_kind::require_string and right_kind == TYPE_node::TYPE_kind::forbid_string)
+                or (left_kind == TYPE_node::TYPE_kind::forbid_string and right_kind == TYPE_node::TYPE_kind::require_string))
+            {
+                if (this->MEMBER_root->MEMBER_text == right.MEMBER_root->MEMBER_text)
+                {
+                    return invalid_rule;
+                }
+            }
+        }
+
         return rule(std::make_shared<TYPE_node const>(TYPE_node::TYPE_kind::conjunction, this->MEMBER_root, right.MEMBER_root));
     }
 
     password::rule password::rule::operator ||(rule const & right) const
     {
+        //无效规则短路：invalid || anything = anything
+        if (not this->valid())
+        {
+            return right;
+        }
+        if (not right.valid())
+        {
+            return *this;
+        }
         return rule(std::make_shared<TYPE_node const>(TYPE_node::TYPE_kind::disjunction, this->MEMBER_root, right.MEMBER_root));
     }
 
     password::rule password::rule::operator !() const
     {
+        //无效规则短路：!invalid = invalid
+        if (not this->valid())
+        {
+            return invalid_rule;
+        }
         return rule(std::make_shared<TYPE_node const>(TYPE_node::TYPE_kind::negation, this->MEMBER_root, nullptr));
     }
 
@@ -2369,9 +2582,9 @@ namespace OKps
         return this->MEMBER_root->INNER_satisfy(content);
     }
 
-    std::string password::rule::INNER_generate() const
+    std::string password::rule::INNER_generate(std::uintmax_t try_count) const
     {
-        for (std::size_t attempt = 0; attempt < 512; attempt++)
+        for (std::uintmax_t attempt = 0; attempt < try_count; attempt++)
         {
             TYPE_node::TYPE_constraints constraints;
             if (this->MEMBER_root != nullptr)
@@ -2416,7 +2629,7 @@ namespace OKps
         //直接就地生成，不经过额外的缓冲区
         try
         {
-            std::random_device & device = random_device_instance();
+            std::random_device device;
             std::uniform_int_distribution<unsigned int> distribution(0, 255);
             for (auto & item : this->MEMBER_data)
             {
@@ -2832,10 +3045,38 @@ namespace OKps
             std::byte{0x4f}, std::byte{0x4b}, std::byte{0x70}, std::byte{0x73}
         };
 
-        //验证器的附加认证数据
-        std::string const verifier_associated_data = "OKps.verifier";
-        //数据密钥的附加认证数据
-        std::string const data_key_associated_data = "OKps.data_key";
+        //V2 文件格式：验证器和数据密钥都用完整的文件头字段作为 AAD。
+        //这样 magic / version / salt / iterations / record_count 中任何一个被外部篡改都会导致
+        //Poly1305 tag 不匹配，从而在解密阶段被检出。
+        //AAD 布局 = magic(8) || version_le(4) || salt(16) || iterations_le(4) || record_count_le(8) = 40 字节。
+        std::string make_full_header_aad
+        (
+            std::array<std::byte, 8> const & magic_bytes,
+            std::uint32_t const file_version,
+            std::vector<std::byte> const & salt,
+            std::uint32_t const iterations,
+            std::uint64_t const record_count
+        )
+        {
+            std::string aad;
+            aad.reserve(40);
+            aad.append(reinterpret_cast<char const *>(magic_bytes.data()), magic_bytes.size());
+
+            std::array<std::byte, 4> buffer{};
+            store_32_little_endian(buffer.data(), file_version);
+            aad.append(reinterpret_cast<char const *>(buffer.data()), buffer.size());
+
+            aad.append(reinterpret_cast<char const *>(salt.data()), salt.size());
+
+            store_32_little_endian(buffer.data(), iterations);
+            aad.append(reinterpret_cast<char const *>(buffer.data()), buffer.size());
+
+            std::array<std::byte, 8> big_buffer{};
+            store_64_little_endian(big_buffer.data(), record_count);
+            aad.append(reinterpret_cast<char const *>(big_buffer.data()), big_buffer.size());
+
+            return aad;
+        }
 
         //从流中读取恰好 length 个字节
         void read_all(std::istream & source, std::byte * const target, std::streamsize const length)
@@ -2917,10 +3158,31 @@ namespace OKps
         std::byte{'O'}, std::byte{'K'}, std::byte{'p'}, std::byte{'s'},
         std::byte{'P'}, std::byte{'M'}, std::byte{'S'}, std::byte{'1'}
     };
-    //文件格式版本
-    std::uint32_t const password_manager::version = 1;
+    //文件格式版本（当前库写出的版本）
+    std::uint32_t const password_manager::version = 2;
+    //支持的最小/最大版本（读文件时允许的范围）
+    std::uint32_t const password_manager::supported_min_version = 1;
+    std::uint32_t const password_manager::supported_max_version = 2;
+    //V2 文件头末尾 record_count 字段的字节数
+    std::streamoff const password_manager::record_count_length = 8;
+
+    //辅助：根据版本返回文件头字节数
+    std::streamoff password_manager::header_length_for(std::uint32_t const file_version) noexcept
+    {
+        //magic(8) + version(4) + salt(16) + iterations(4) + verifier(32) + data_key(60) = 124
+        std::streamoff constexpr v1_base = 8 + 4 + 16 + 4 + 32 + 60;
+        if (file_version >= 2)
+        {
+            return v1_base + record_count_length;
+        }
+        return v1_base;
+    }
+    //新建文件头字节数 = V2 头长度
+    std::streamoff const password_manager::header_length = header_length_for(version);
     //PBKDF2 的迭代次数
     std::uint32_t const password_manager::default_iterations = 600000;
+    //PBKDF2 迭代次数的上限：10^8 次在现代 CPU 上约 3-5 秒，足以抵御 DoS
+    std::uint32_t const password_manager::max_iterations = 100000000;
     //验证器的 nonce 字节数
     std::streamoff const password_manager::verifier_nonce_length = 12;
     //验证器字段的总字节数：nonce 加密文加 tag
@@ -2931,9 +3193,6 @@ namespace OKps
     std::streamoff const password_manager::data_key_ciphertext_length = static_cast<std::streamoff>(data_key_plaintext_length) + aead_overhead;
     //长度字段的字节数
     std::streamoff const password_manager::length_field_length = static_cast<std::streamoff>(field_length);
-    //文件头的字节数
-    std::streamoff const password_manager::header_length
-        = 8 + 4 + static_cast<std::streamoff>(salt_length) + 4 + verifier_ciphertext_length + data_key_ciphertext_length;
 
     /*
     password_manager::TYPE_record_position
@@ -3059,9 +3318,11 @@ namespace OKps
     password_manager::password_manager(password const & main_password, std::filesystem::path const & file)
         : MEMBER_file()
         , MEMBER_path(file)
+        , MEMBER_file_version(version)
         , MEMBER_master_key()
         , MEMBER_salt()
         , MEMBER_iterations(default_iterations)
+        , MEMBER_record_count(0)
         , MEMBER_index()
     {
         std::error_code error;
@@ -3072,7 +3333,7 @@ namespace OKps
         }
 
         //只有不存在的文件才视为全新的文件
-        //本对象写出的文件至少包含完整的文件头，因此已存在却短于文件头（含长度为0）
+        //本对象写出的文件至少包含完整的文件头，因此已存在却短于 V1 最小头长度（含长度为0）
         //只可能是被外部截断或篡改，按完整性破坏报告
         bool create_new = not existed;
         if (existed)
@@ -3082,7 +3343,7 @@ namespace OKps
             {
                 throw std::runtime_error("无法读取密码文件的大小：" + error.message());
             }
-            if (file_size < static_cast<std::uintmax_t>(header_length))
+            if (file_size < static_cast<std::uintmax_t>(header_length_for(supported_min_version)))
             {
                 throw verification_failure("密码文件被截断：缺少完整的文件头");
             }
@@ -3132,7 +3393,12 @@ namespace OKps
             read_all(MEMBER_file, MEMBER_salt.data(), static_cast<std::streamsize>(salt_length));
             std::array<std::byte, 4> buffer{};
             read_all(MEMBER_file, buffer.data(), static_cast<std::streamsize>(buffer.size()));
-            MEMBER_iterations = load_32_little_endian(buffer.data());
+            std::uint32_t const loaded_iterations = load_32_little_endian(buffer.data());
+            if (loaded_iterations == 0 or loaded_iterations > max_iterations)
+            {
+                throw verification_failure("密码文件头中的迭代次数超出允许范围");
+            }
+            MEMBER_iterations = loaded_iterations;
         }
         catch (...)
         {
@@ -3188,7 +3454,7 @@ namespace OKps
 
     std::streamoff password_manager::INNER_records_begin() const
     {
-        return header_length;
+        return header_length_for(MEMBER_file_version);
     }
 
     void password_manager::INNER_create()
@@ -3224,11 +3490,21 @@ namespace OKps
         store_32_little_endian(buffer.data(), MEMBER_iterations);
         write_all(target, buffer.data(), static_cast<std::streamsize>(buffer.size()));
 
+        //构造完整 header AAD：文件头里的所有静态字段都会被认证保护
+        std::string const full_aad = make_full_header_aad
+        (
+            magic,
+            version,
+            MEMBER_salt,
+            MEMBER_iterations,
+            MEMBER_record_count
+        );
+
         chacha20_poly1305_encryptor const encryptor(MEMBER_master_key);
 
         //验证器：加密一个固定常量
         chacha20_poly1305_encryptor::plaintext const verifier_plaintext(std::vector<std::byte>(verifier_value.begin(), verifier_value.end()));
-        chacha20_poly1305_encryptor::ciphertext const verifier_ciphertext = encryptor.encrypt(verifier_plaintext, verifier_associated_data);
+        chacha20_poly1305_encryptor::ciphertext const verifier_ciphertext = encryptor.encrypt(verifier_plaintext, full_aad);
         if (verifier_ciphertext.size() != static_cast<std::size_t>(verifier_ciphertext_length))
         {
             throw std::runtime_error("验证器的密文长度异常");
@@ -3239,7 +3515,7 @@ namespace OKps
         std::vector<std::byte> key_buffer(data_key.data().begin(), data_key.data().end());
         try
         {
-            chacha20_poly1305_encryptor::ciphertext const data_key_ciphertext = encryptor.encrypt(chacha20_poly1305_encryptor::plaintext(key_buffer), data_key_associated_data);
+            chacha20_poly1305_encryptor::ciphertext const data_key_ciphertext = encryptor.encrypt(chacha20_poly1305_encryptor::plaintext(key_buffer), full_aad);
             secure_clear(key_buffer);
             if (data_key_ciphertext.size() != static_cast<std::size_t>(data_key_ciphertext_length))
             {
@@ -3252,10 +3528,18 @@ namespace OKps
             secure_clear(key_buffer);
             throw;
         }
+
+        //V2 格式末尾写 record_count（8 字节小端）
+        std::array<std::byte, 8> big_buffer{};
+        store_64_little_endian(big_buffer.data(), MEMBER_record_count);
+        write_all(target, big_buffer.data(), static_cast<std::streamsize>(big_buffer.size()));
     }
 
     void password_manager::INNER_read_header()
     {
+        static constexpr std::streamoff verifier_offset = 8 + 4 + 16 + 4;      // 32
+        static constexpr std::streamoff data_key_offset = verifier_offset + 32; // 64
+
         TYPE_stream_guard guard(MEMBER_file);
         MEMBER_file.clear();
         MEMBER_file.seekg(0, std::ios::beg);
@@ -3264,6 +3548,7 @@ namespace OKps
             throw std::runtime_error("无法读取密码文件头");
         }
 
+        // 1. magic
         std::array<std::byte, 8> file_magic{};
         read_all(MEMBER_file, file_magic.data(), static_cast<std::streamsize>(file_magic.size()));
         if (not constant_time_equal(file_magic.data(), magic.data(), magic.size()))
@@ -3271,51 +3556,102 @@ namespace OKps
             throw verification_failure("这不是本库创建的密码文件：文件标识不匹配");
         }
 
+        // 2. version
         std::array<std::byte, 4> buffer{};
         read_all(MEMBER_file, buffer.data(), static_cast<std::streamsize>(buffer.size()));
-        if (load_32_little_endian(buffer.data()) != version)
+        std::uint32_t const file_version = load_32_little_endian(buffer.data());
+        if (file_version < supported_min_version or file_version > supported_max_version)
         {
             throw std::runtime_error("不支持的密码文件格式版本");
         }
+        MEMBER_file_version = file_version;
 
+        // 3. salt
         MEMBER_salt.resize(salt_length);
         read_all(MEMBER_file, MEMBER_salt.data(), static_cast<std::streamsize>(salt_length));
 
+        // 4. iterations
         read_all(MEMBER_file, buffer.data(), static_cast<std::streamsize>(buffer.size()));
         std::uint32_t const iterations = load_32_little_endian(buffer.data());
-        if (iterations == 0)
+        if (iterations == 0 or iterations > max_iterations)
         {
-            throw verification_failure("密码文件头中的迭代次数非法");
+            throw verification_failure("密码文件头中的迭代次数超出允许范围");
         }
         MEMBER_iterations = iterations;
 
+        // 5. (V2 only) 先读 record_count——它在 data_key 之后，而 AAD 解密 verifier/data_key 都需要它
+        std::uint64_t loaded_record_count = 0;
+        if (file_version >= 2)
+        {
+            MEMBER_file.clear();
+            MEMBER_file.seekg(std::streampos(header_length_for(file_version) - record_count_length), std::ios::beg);
+            if (not MEMBER_file)
+            {
+                throw verification_failure("密码文件被截断：缺少 record_count 字段");
+            }
+            std::array<std::byte, 8> big_buffer{};
+            read_all(MEMBER_file, big_buffer.data(), static_cast<std::streamsize>(big_buffer.size()));
+            loaded_record_count = load_64_little_endian(big_buffer.data());
+            MEMBER_record_count = loaded_record_count;
+        }
+
+        // 6. 拼 AAD（V1 用固定字符串；V2 用完整 header 字段）
+        std::string aad;
+        if (file_version >= 2)
+        {
+            aad = make_full_header_aad(magic, file_version, MEMBER_salt, MEMBER_iterations, loaded_record_count);
+        }
+        else
+        {
+            aad = "OKps.verifier";
+        }
+
         chacha20_poly1305_encryptor const encryptor(MEMBER_master_key);
 
-        //验证器解密成功且内容正确，说明主密码正确
+        // 7. 读并解密 verifier（起始位置 = 32）
+        MEMBER_file.clear();
+        MEMBER_file.seekg(std::streampos(verifier_offset), std::ios::beg);
+        if (not MEMBER_file)
+        {
+            throw std::runtime_error("无法定位到验证器字段");
+        }
         chacha20_poly1305_encryptor::ciphertext const verifier_ciphertext(MEMBER_file, static_cast<std::streamsize>(verifier_ciphertext_length));
         chacha20_poly1305_encryptor::plaintext verifier_plaintext;
         try
         {
-            verifier_plaintext = encryptor.decrypt(verifier_ciphertext, verifier_associated_data);
+            verifier_plaintext = encryptor.decrypt(verifier_ciphertext, aad);
         }
         catch (std::runtime_error const &)
         {
             throw std::runtime_error("主密码错误或文件头已损坏");
         }
-        if (verifier_plaintext.size() != verifier_value.size())
-        {
-            throw verification_failure("密码文件头已损坏");
-        }
-        if (not constant_time_equal(verifier_plaintext.data().data(), verifier_value.data(), verifier_value.size()))
+        if (verifier_plaintext.size() != verifier_value.size() or
+            not constant_time_equal(verifier_plaintext.data().data(), verifier_value.data(), verifier_value.size()))
         {
             throw std::runtime_error("主密码错误或文件头已损坏");
         }
 
+        // 8. 读并解密 data_key（起始位置 = 64）
+        MEMBER_file.clear();
+        MEMBER_file.seekg(std::streampos(data_key_offset), std::ios::beg);
+        if (not MEMBER_file)
+        {
+            throw std::runtime_error("无法定位到数据密钥字段");
+        }
         chacha20_poly1305_encryptor::ciphertext const data_key_ciphertext(MEMBER_file, static_cast<std::streamsize>(data_key_ciphertext_length));
         chacha20_poly1305_encryptor::plaintext data_key_plaintext;
         try
         {
-            data_key_plaintext = encryptor.decrypt(data_key_ciphertext, data_key_associated_data);
+            if (file_version >= 2)
+            {
+                //V2 verifier 和 data_key 用同一个 full header AAD
+                data_key_plaintext = encryptor.decrypt(data_key_ciphertext, aad);
+            }
+            else
+            {
+                //V1 data_key 用不同的固定字符串 AAD
+                data_key_plaintext = encryptor.decrypt(data_key_ciphertext, std::string("OKps.data_key"));
+            }
         }
         catch (std::runtime_error const &)
         {
@@ -3329,9 +3665,11 @@ namespace OKps
 
     chacha20_poly1305_encryptor::key_type password_manager::INNER_read_data_key() const
     {
+        static constexpr std::streamoff data_key_offset = 8 + 4 + 16 + 4 + 32; // 64
+
         TYPE_stream_guard guard(MEMBER_file);
         MEMBER_file.clear();
-        MEMBER_file.seekg(std::streampos(header_length - data_key_ciphertext_length));
+        MEMBER_file.seekg(std::streampos(data_key_offset), std::ios::beg);
         if (not MEMBER_file)
         {
             throw std::runtime_error("无法定位到文件头中的数据密钥");
@@ -3342,7 +3680,33 @@ namespace OKps
         {
             chacha20_poly1305_encryptor::ciphertext const encrypted(MEMBER_file, static_cast<std::streamsize>(data_key_ciphertext_length));
             chacha20_poly1305_encryptor const encryptor(MEMBER_master_key);
-            decrypted = encryptor.decrypt(encrypted, data_key_associated_data);
+
+            //根据文件版本拼 AAD（与 INNER_read_header 一致）
+            std::string aad;
+            if (MEMBER_file_version >= 2)
+            {
+                std::uint64_t record_count = MEMBER_record_count;
+                //如果此函数被独立调用（理论上不会，但防御一下），从文件末尾读 record_count
+                if (record_count == 0)
+                {
+                    //seek 到 record_count 字段位置
+                    MEMBER_file.clear();
+                    MEMBER_file.seekg(std::streampos(header_length_for(MEMBER_file_version) - record_count_length), std::ios::beg);
+                    std::array<std::byte, 8> big_buffer{};
+                    read_all(MEMBER_file, big_buffer.data(), static_cast<std::streamsize>(big_buffer.size()));
+                    record_count = load_64_little_endian(big_buffer.data());
+                }
+                aad = make_full_header_aad(magic, MEMBER_file_version, MEMBER_salt, MEMBER_iterations, record_count);
+            }
+            else
+            {
+                aad = "OKps.data_key";
+            }
+
+            //回到 data_key 起始位置
+            MEMBER_file.clear();
+            MEMBER_file.seekg(std::streampos(data_key_offset), std::ios::beg);
+            decrypted = encryptor.decrypt(encrypted, aad);
         }
         catch (std::runtime_error const &)
         {
@@ -3388,8 +3752,12 @@ namespace OKps
         }
 
         std::array<std::byte, field_length> buffer{};
-        //跳过 ID 字段
         read_all(MEMBER_file, buffer.data(), static_cast<std::streamsize>(field_length));
+        id_type const disk_id = static_cast<id_type>(load_64_little_endian(buffer.data()));
+        if (disk_id != iterator->first)
+        {
+            throw verification_failure("内存索引与磁盘记录不匹配：磁盘上的 ID 与索引不符");
+        }
         read_all(MEMBER_file, buffer.data(), static_cast<std::streamsize>(field_length));
         std::uint64_t const payload_length_value = load_64_little_endian(buffer.data());
         if (payload_length_value > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
@@ -3464,6 +3832,13 @@ namespace OKps
             position += static_cast<std::streamoff>(field_length) * 2 + static_cast<std::streamoff>(payload_length);
         }
 
+        //V2 格式：扫描完所有记录后，必须与 header 里声明的 record_count 精确匹配。
+        //这样攻击者截断文件或删除完整记录都会被检出。
+        if (MEMBER_file_version >= 2 and static_cast<std::uint64_t>(index.size()) != MEMBER_record_count)
+        {
+            throw verification_failure("密码文件损坏：实际记录数与声明的记录数不符（可能被截断或删除了部分记录）");
+        }
+
         MEMBER_index.swap(index);
     }
 
@@ -3485,15 +3860,31 @@ namespace OKps
             throw std::runtime_error("无法创建临时文件");
         }
 
+        //新索引与临时文件的写入同步构建，全部成功后才替换旧索引
+        std::map<id_type, std::streampos> index;
+        std::streamoff position = header_length_for(MEMBER_file_version);
+        std::array<std::byte, field_length> buffer{};
+
+        //V2 header 末尾写 record_count（由 AAD 认证保护）
+        //在写头之前就知道最终 count：根据操作类型和旧索引大小推算
+        {
+            bool const id_exists = (MEMBER_index.find(id) != MEMBER_index.end());
+            std::uint64_t final_count = MEMBER_index.size();
+            if (target != nullptr and not id_exists)
+            {
+                final_count += 1; //新增
+            }
+            else if (target == nullptr and id_exists)
+            {
+                final_count -= 1; //删除
+            }
+            //change 或 create(id=0) 情况下大小不变
+            MEMBER_record_count = final_count;
+        }
         this->INNER_write_header(output, new_data_key);
 
         chacha20_poly1305_encryptor const old_encryptor(old_data_key);
         chacha20_poly1305_encryptor const new_encryptor(new_data_key);
-
-        //新索引与临时文件的写入同步构建，全部成功后才替换旧索引
-        std::map<id_type, std::streampos> index;
-        std::streamoff position = header_length;
-        std::array<std::byte, field_length> buffer{};
 
         auto const write_record = [&](id_type const record_id, std::string const & sign, password const & content) -> void
         {
@@ -3620,16 +4011,20 @@ namespace OKps
             MEMBER_file.open(MEMBER_path, std::ios::in | std::ios::out | std::ios::binary);
             throw std::runtime_error("无法替换密码文件：" + error.message());
         }
-        temporary_file.commit();
 
+        //rename 成功 = 事务提交点。一旦磁盘上的文件被替换，内存中的索引必须立即交换，
+        //然后才能继续。这一步之后，文件与索引无论如何都是新状态，不能再回退。
+        temporary_file.commit();
+        MEMBER_index.swap(index);
+
+        //让文件流跟上新版本。这一步失败不影响提交事实，因为磁盘文件和内存索引都已是新状态，
+        //但意味着调用方当前无法继续执行需要读写文件的操作。
         MEMBER_file.clear();
         MEMBER_file.open(MEMBER_path, std::ios::in | std::ios::out | std::ios::binary);
         if (not MEMBER_file.is_open())
         {
-            throw std::runtime_error("重新打开密码文件失败");
+            throw std::runtime_error("密码文件已成功更新，但无法重新打开文件流");
         }
-
-        MEMBER_index.swap(index);
     }
 
     /*

@@ -62,6 +62,8 @@ namespace OKps
         password() noexcept;
         //根据规则随机生成密码
         explicit password(password::rule const & flag);
+        //根据规则随机生成密码，指定允许的尝试次数
+        explicit password(password::rule const & flag, std::uintmax_t try_count);
         //存储指定的密码
         explicit password(std::string const & content);
         //将涉密内存全部设置为0
@@ -170,7 +172,7 @@ namespace OKps
         //判断 content 是否满足此规则
         bool INNER_satisfy(std::string const & content) const;
         //按此规则生成一个随机密码
-        std::string INNER_generate() const;
+        std::string INNER_generate(std::uintmax_t try_count = 512) const;
 
         friend class password;
     public:
@@ -238,6 +240,14 @@ namespace OKps
         rule operator ||(rule const & right) const;
         //逻辑非
         rule operator !() const;
+
+        //空值：表示无效或冲突的规则
+        static rule const invalid_rule;
+        //判断当前规则是否有效
+        bool valid() const noexcept;
+        //比较两个规则是否相同（仅比较根节点类型，不深入比较整棵树）
+        bool operator ==(rule const & right) const noexcept;
+        bool operator !=(rule const & right) const noexcept;
     };
 
     /*
@@ -421,6 +431,23 @@ namespace OKps
         移动后原对象 origin 的 ID 被置为0，sign 被清空，password 被清零。
         */
         class entry;
+
+        //以下静态常量对调用方公开，便于外部工具/校验器读取文件头信息
+
+        //文件标识
+        static std::array<std::byte, 8> const magic;
+        //文件格式版本（当前库写出的版本）
+        static std::uint32_t const version;
+        //支持的最小/最大文件格式版本（读文件时的范围）
+        static std::uint32_t const supported_min_version;
+        static std::uint32_t const supported_max_version;
+        //V2 文件头末尾记录数量字段的字节数
+        static std::streamoff const record_count_length;
+        //文件头的字节数（由版本决定，V1 为 124，V2 为 132）
+        static std::streamoff header_length_for(std::uint32_t const file_version) noexcept;
+        //PBKDF2 迭代次数的上限：超过此值拒绝派生密钥，防止攻击者通过篡改文件头造成 DoS
+        static std::uint32_t const max_iterations;
+
     private:
         //一条记录在文件中的位置信息
         struct TYPE_record_position final
@@ -440,13 +467,9 @@ namespace OKps
             void operator =(TYPE_record_position && origin) noexcept;
         };
 
-        //文件标识
-        static std::array<std::byte, 8> const magic;
-        //文件格式版本
-        static std::uint32_t const version;
-        //文件头的字节数
+        //新建文件头的字节数
         static std::streamoff const header_length;
-        //PBKDF2 的迭代次数
+        //PBKDF2 的迭代次数（新建文件时使用）
         static std::uint32_t const default_iterations;
         //验证器的 nonce 字节数
         static std::streamoff const verifier_nonce_length;
@@ -462,12 +485,16 @@ namespace OKps
         //文件流。读操作会移动读指针，但对调用方无感知，故为 mutable
         mutable std::fstream MEMBER_file;
         std::filesystem::path MEMBER_path;
+        //当前操作的文件格式版本（1 或 2）
+        std::uint32_t MEMBER_file_version;
         //由主密码派生的主密钥，仅用于加解密数据密钥
         chacha20_poly1305_encryptor::key_type MEMBER_master_key;
         //PBKDF2 的盐值
         std::vector<std::byte> MEMBER_salt;
         //PBKDF2 的迭代次数
         std::uint32_t MEMBER_iterations;
+        //V2 文件头中的记录数量（V1 固定为 0，不校验）
+        std::uint64_t MEMBER_record_count;
         /*
         索引：ID -> 记录起始偏移
 
